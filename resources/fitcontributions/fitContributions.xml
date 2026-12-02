@@ -21,5 +21,12 @@
             precision="1"
             dataLabel="@Strings.FitCleanAvgPaceLabel"
             unitLabel="@Strings.FitCleanAvgPaceUnits" />
+        <fitField
+            id="3"
+            displayInActivitySummary="true"
+            sortOrder="3"
+            precision="0"
+            dataLabel="@Strings.FitNativeLapsLabel"
+            unitLabel="@Strings.FitCleanLapsUnits" />
     </fitContributions>
 </resources>

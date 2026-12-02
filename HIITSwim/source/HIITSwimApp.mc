@@ -5,7 +5,6 @@ import Toybox.Attention;
 import Toybox.FitContributor;
 import Toybox.Lang;
 import Toybox.Math;
-import Toybox.Sensor;
 import Toybox.System;
 import Toybox.Timer;
 import Toybox.WatchUi;
@@ -13,9 +12,9 @@ import Toybox.WatchUi;
 //! Main entry point and session controller for HIIT Swim (Venu 3).
 //!
 //! Records a standard Pool Swim FIT activity (SPORT_SWIMMING / SUB_SPORT_LAP_SWIMMING)
-//! split by session.addLap() at every workout stage transition, with custom session
-//! and per-stage FitContributor fields so Warm-up, 4x(4-lap Fast + 1:1 Rest), and
-//! Cool-down sync cleanly to Garmin Connect alongside continuous heart-rate telemetry.
+//! split by session.addLap() at every workout stage transition, using lightweight 1 Hz
+//! Activity.getActivityInfo() polling with zero extra Sensor/compass listeners so Garmin's
+//! native swim IMU engine runs cleanly without interference.
 class HIITSwimApp extends Application.AppBase {
 
     // Developer FIT field IDs matching HIITSwim/resources/fitcontributions/fitContributions.xml
@@ -25,8 +24,8 @@ class HIITSwimApp extends Application.AppBase {
     private static const FIT_FIELD_STAGE_DISTANCE_ID as Number = 3;
     private static const FIT_FIELD_STAGE_LAPS_ID as Number = 4;
 
-    // 250ms tick gives crisp 1:1 rest countdowns and 3-2-1 haptic alerts
-    private static const POLL_INTERVAL_MS as Number = 250;
+    // Lightweight 1 Hz cadence (matches native Pool Swim display refresh & 3-2-1 countdowns)
+    private static const POLL_INTERVAL_MS as Number = 1000;
 
     private var _engine as HIITWorkoutEngine;
     private var _filter as SwimSanityFilter;
@@ -43,7 +42,6 @@ class HIITSwimApp extends Application.AppBase {
     private var _lastNativeDistanceMeters as Float;
     private var _lastNativeLapActiveMs as Number;
     private var _stageLapClockMs as Number;
-    private var _latestHeadingRad as Float?;
     private var _currentHeartRate as Number?;
 
     public function initialize() {
@@ -63,14 +61,10 @@ class HIITSwimApp extends Application.AppBase {
         _lastNativeDistanceMeters = 0.0;
         _lastNativeLapActiveMs = 0;
         _stageLapClockMs = 0;
-        _latestHeadingRad = null;
         _currentHeartRate = null;
     }
 
     public function onStart(state as Dictionary?) as Void {
-        Sensor.setEnabledSensors([Sensor.SENSOR_HEARTRATE] as Array<Sensor.SensorType>);
-        Sensor.enableSensorEvents(method(:onSensorEvent));
-
         var pollTimer = new Timer.Timer();
         pollTimer.start(method(:onPollTimer), POLL_INTERVAL_MS, true);
         _pollTimer = pollTimer;
@@ -82,8 +76,6 @@ class HIITSwimApp extends Application.AppBase {
             pollTimer.stop();
             _pollTimer = null;
         }
-
-        Sensor.enableSensorEvents(null);
 
         var session = _session;
         if (session != null && session.isRecording()) {
@@ -99,27 +91,12 @@ class HIITSwimApp extends Application.AppBase {
     }
 
     // -------------------------------------------------------------------------
-    // Sensor & Periodic Polling
+    // Lightweight 1 Hz Polling
     // -------------------------------------------------------------------------
-
-    public function onSensorEvent(sensorInfo as Sensor.Info) as Void {
-        var heading = sensorInfo.heading;
-        if (heading != null) {
-            _latestHeadingRad = heading;
-            if (_engine.isOpenSwimStage()) {
-                _filter.recordHeadingSample(heading);
-            }
-        }
-        var hr = sensorInfo.heartRate;
-        if (hr != null && hr > 0) {
-            _currentHeartRate = hr;
-        }
-    }
 
     public function onPollTimer() as Void {
         var stage = _engine.getStage();
         if (stage == HIITWorkoutEngine.STAGE_READY || stage == HIITWorkoutEngine.STAGE_COMPLETE) {
-            // Keep live HR fresh on Ready/Complete screens without advancing workout timers
             sampleHeartRate(Activity.getActivityInfo());
             return;
         }
@@ -137,22 +114,22 @@ class HIITSwimApp extends Application.AppBase {
 
         var actInfo = Activity.getActivityInfo();
         var hr = sampleHeartRate(actInfo);
-        var headingRad = readCurrentHeadingRad();
 
         // Advance HIIT workout clock & check Rest auto-transitions / countdown ticks
         var tickEvent = _engine.tick(deltaMs);
         if (tickEvent == HIITWorkoutEngine.TICK_FAST_TARGET_REACHED) {
-            // Subtle buzz at 3:00 mark; Fast continues until Top-Right is pressed
             vibrateTick();
         } else if (tickEvent == HIITWorkoutEngine.TICK_REST_COUNTDOWN_PULSE) {
             vibrateTick();
         } else if (tickEvent == HIITWorkoutEngine.TICK_REST_FINISHED_NEXT_FAST) {
             commitLapMarkerToFit();
-            prepareStageSensorState(HIITWorkoutEngine.STAGE_FAST, actInfo, headingRad);
+            prepareStageSensorState(HIITWorkoutEngine.STAGE_FAST, actInfo);
+            syncSessionFitFields();
             vibrateGoAlert();
         } else if (tickEvent == HIITWorkoutEngine.TICK_REST_FINISHED_COOLDOWN) {
             commitLapMarkerToFit();
-            prepareStageSensorState(HIITWorkoutEngine.STAGE_COOLDOWN, actInfo, headingRad);
+            prepareStageSensorState(HIITWorkoutEngine.STAGE_COOLDOWN, actInfo);
+            syncSessionFitFields();
             vibrateGoAlert();
         }
 
@@ -160,14 +137,13 @@ class HIITSwimApp extends Application.AppBase {
         if (_engine.isOpenSwimStage()) {
             _stageLapClockMs += deltaMs;
             _filter.recordHeartRateSample(hr);
-            _filter.recordHeadingSample(headingRad);
-            interceptNativeLaps(actInfo, headingRad);
+            if (interceptNativeLaps(actInfo)) {
+                syncSessionFitFields();
+            }
         } else {
-            // Keep native distance baseline synced during Fast/Rest so zero stale delta leaks
             syncNativeDistanceBaseline(actInfo);
         }
 
-        syncSessionFitFields();
         WatchUi.requestUpdate();
     }
 
@@ -175,8 +151,6 @@ class HIITSwimApp extends Application.AppBase {
     // Top-Right Stage Progression & Session Lifecycle
     // -------------------------------------------------------------------------
 
-    //! Called on Top-Right physical button press (KEY_ENTER).
-    //! Returns the new STAGE_* constant so the delegate knows when to open Save/Discard.
     public function advanceWorkoutStage() as Number {
         var currentStage = _engine.getStage();
 
@@ -190,7 +164,6 @@ class HIITSwimApp extends Application.AppBase {
         }
 
         var actInfo = Activity.getActivityInfo();
-        var headingRad = readCurrentHeadingRad();
         var newStage = _engine.advanceStage();
 
         if (newStage == HIITWorkoutEngine.STAGE_COMPLETE) {
@@ -206,9 +179,8 @@ class HIITSwimApp extends Application.AppBase {
             return newStage;
         }
 
-        // Close previous stage's FIT lap block and prepare sensors for the new stage
         commitLapMarkerToFit();
-        prepareStageSensorState(newStage, actInfo, headingRad);
+        prepareStageSensorState(newStage, actInfo);
         syncSessionFitFields();
 
         if (newStage == HIITWorkoutEngine.STAGE_FAST) {
@@ -223,7 +195,6 @@ class HIITSwimApp extends Application.AppBase {
         return newStage;
     }
 
-    //! Resume swimming cool-down from the completion menu if the user wants extra laps.
     public function resumeCooldown() as Void {
         if (_engine.getStage() != HIITWorkoutEngine.STAGE_COMPLETE) {
             return;
@@ -239,14 +210,13 @@ class HIITSwimApp extends Application.AppBase {
             session.start();
         }
 
-        _filter.onResume(readCurrentHeadingRad());
+        _filter.onResume();
         _engine.resumeCooldown();
 
         vibrateShort();
         WatchUi.requestUpdate();
     }
 
-    //! Finalize FIT fields, save the recorded Pool Swim activity, and exit.
     public function saveAndExit() as Void {
         syncSessionFitFields();
 
@@ -263,7 +233,6 @@ class HIITSwimApp extends Application.AppBase {
         System.exit();
     }
 
-    //! Discard the recorded activity after confirmation and exit.
     public function discardAndExit() as Void {
         var session = _session;
         if (session != null) {
@@ -278,7 +247,6 @@ class HIITSwimApp extends Application.AppBase {
         System.exit();
     }
 
-    //! Manual +1 lap override (Bottom-Right short press) during Warm-up or Cool-down.
     public function manualAddOpenLap() as Void {
         if (!_engine.isOpenSwimStage()) {
             return;
@@ -291,7 +259,6 @@ class HIITSwimApp extends Application.AppBase {
         WatchUi.requestUpdate();
     }
 
-    //! Manual -1 lap override (Bottom-Right long press) during Warm-up or Cool-down.
     public function manualRemoveOpenLap() as Void {
         if (!_engine.isOpenSwimStage()) {
             return;
@@ -389,7 +356,6 @@ class HIITSwimApp extends Application.AppBase {
 
         session.start();
         _engine.advanceStage(); // READY -> WARMUP
-        _filter.recordHeadingSample(readCurrentHeadingRad());
 
         vibrateShort();
         WatchUi.requestUpdate();
@@ -397,27 +363,24 @@ class HIITSwimApp extends Application.AppBase {
 
     private function prepareStageSensorState(
         newStage as Number,
-        actInfo as Activity.Info?,
-        headingRad as Float?
+        actInfo as Activity.Info?
     ) as Void {
         syncNativeDistanceBaseline(actInfo);
         _stageLapClockMs = 0;
         _lastNativeLapActiveMs = 0;
 
         if (newStage == HIITWorkoutEngine.STAGE_COOLDOWN) {
-            // Fresh counter for Cool-down laps, marked post-rest after stationary Rest 4/4
             _filter.reset();
             _filter.onPause();
-            _filter.onResume(headingRad);
+            _filter.onResume();
         } else if (newStage == HIITWorkoutEngine.STAGE_FAST || newStage == HIITWorkoutEngine.STAGE_REST) {
-            // Suspend native lap counting during fixed 4-lap Fast & stationary Rest stages
             _filter.onPause();
         }
     }
 
-    private function interceptNativeLaps(actInfo as Activity.Info?, headingRad as Float?) as Void {
+    private function interceptNativeLaps(actInfo as Activity.Info?) as Boolean {
         if (actInfo == null || actInfo.elapsedDistance == null) {
-            return;
+            return false;
         }
 
         var nativeDist = actInfo.elapsedDistance as Float;
@@ -439,20 +402,14 @@ class HIITSwimApp extends Application.AppBase {
             _lastNativeDistanceMeters = nativeDist;
             _lastNativeLapActiveMs = _stageLapClockMs;
 
-            var anyCommitted = false;
             for (var i = 0; i < lapCount; i++) {
-                var res = _filter.onNativeLapEvent(perLapSec, headingRad);
-                if (res == SwimSanityFilter.RESULT_ACCEPTED ||
-                    res == SwimSanityFilter.RESULT_MERGED_ACCEPTED) {
-                    anyCommitted = true;
-                }
+                _filter.onNativeLapEvent(perLapSec);
             }
 
-            if (anyCommitted) {
-                _engine.setActiveOpenStageLaps(_filter.getValidLaps());
-                vibrateTick();
-            }
+            _engine.setActiveOpenStageLaps(_filter.getValidLaps());
+            return true;
         }
+        return false;
     }
 
     private function syncNativeDistanceBaseline(actInfo as Activity.Info?) as Void {
@@ -462,30 +419,14 @@ class HIITSwimApp extends Application.AppBase {
     }
 
     private function sampleHeartRate(actInfo as Activity.Info?) as Number? {
-        var hr = null;
         if (actInfo != null && actInfo.currentHeartRate != null) {
-            hr = actInfo.currentHeartRate;
-        } else {
-            var sInfo = Sensor.getInfo();
-            var sensorHr = sInfo.heartRate;
-            if (sensorHr != null) {
-                hr = sensorHr;
+            var hr = actInfo.currentHeartRate;
+            if (hr != null && hr > 0) {
+                _currentHeartRate = hr;
+                return hr;
             }
         }
-        if (hr != null && hr > 0) {
-            _currentHeartRate = hr;
-        }
-        return hr;
-    }
-
-    private function readCurrentHeadingRad() as Float? {
-        var sInfo = Sensor.getInfo();
-        var heading = sInfo.heading;
-        if (heading != null) {
-            _latestHeadingRad = heading;
-            return heading;
-        }
-        return _latestHeadingRad;
+        return _currentHeartRate;
     }
 
     private function writeCompletedStageLapFields() as Void {

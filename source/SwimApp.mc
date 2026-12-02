@@ -5,17 +5,19 @@ import Toybox.Attention;
 import Toybox.FitContributor;
 import Toybox.Lang;
 import Toybox.Math;
-import Toybox.Sensor;
 import Toybox.System;
 import Toybox.Timer;
 import Toybox.WatchUi;
 
 //! Main entry point and session controller for CleanSwim (Venu 3 Pool Swim Watch App).
 //!
-//! Manages:
-//!   - ActivityRecording.Session configured for SPORT_SWIMMING / SUB_SPORT_LAP_SWIMMING
-//!   - Developer FIT fields (clean_distance, clean_laps, clean_avg_pace)
-//!   - Continuous HR + compass heading sampling and native lap interception via SwimSanityFilter
+//! Designed for zero interference with Garmin's native pool-swimming IMU engine:
+//!   - Uses ActivityRecording.Session (SPORT_SWIMMING / SUB_SPORT_LAP_SWIMMING)
+//!     without opening extra Toybox.Sensor / magnetometer listeners
+//!   - Polls Activity.getActivityInfo() at a lightweight 1 Hz cadence
+//!   - Writes FitContributor session fields only on state/lap changes (never every tick)
+//!   - Suppresses automatic mid-swim lap vibrations so the motor cannot inject G-spikes
+//!     into the accelerometer during wall push-offs
 class SwimApp extends Application.AppBase {
 
     public static const SESSION_READY as Number = 0;
@@ -26,9 +28,10 @@ class SwimApp extends Application.AppBase {
     private static const FIT_FIELD_CLEAN_DISTANCE_ID as Number = 0;
     private static const FIT_FIELD_CLEAN_LAPS_ID as Number = 1;
     private static const FIT_FIELD_CLEAN_AVG_PACE_ID as Number = 2;
+    private static const FIT_FIELD_NATIVE_LAPS_ID as Number = 3;
 
-    // 500ms polling cadence balances turn-heading capture precision and low power draw
-    private static const POLL_INTERVAL_MS as Number = 500;
+    // Lightweight 1 Hz cadence matching native Garmin Pool Swim display updates
+    private static const POLL_INTERVAL_MS as Number = 1000;
 
     private var _filter as SwimSanityFilter;
     private var _session as ActivityRecording.Session?;
@@ -37,13 +40,13 @@ class SwimApp extends Application.AppBase {
     private var _fitCleanDistance as FitContributor.Field?;
     private var _fitCleanLaps as FitContributor.Field?;
     private var _fitCleanAvgPace as FitContributor.Field?;
+    private var _fitNativeLaps as FitContributor.Field?;
 
     private var _pollTimer as Timer.Timer?;
     private var _lastNativeDistanceMeters as Float;
     private var _lastNativeLapActiveMs as Number;
     private var _activeElapsedMs as Number;
     private var _lastTickSystemMs as Number?;
-    private var _latestHeadingRad as Float?;
 
     public function initialize() {
         AppBase.initialize();
@@ -54,19 +57,16 @@ class SwimApp extends Application.AppBase {
         _fitCleanDistance = null;
         _fitCleanLaps = null;
         _fitCleanAvgPace = null;
+        _fitNativeLaps = null;
 
         _pollTimer = null;
         _lastNativeDistanceMeters = 0.0;
         _lastNativeLapActiveMs = 0;
         _activeElapsedMs = 0;
         _lastTickSystemMs = null;
-        _latestHeadingRad = null;
     }
 
     public function onStart(state as Dictionary?) as Void {
-        Sensor.setEnabledSensors([Sensor.SENSOR_HEARTRATE] as Array<Sensor.SensorType>);
-        Sensor.enableSensorEvents(method(:onSensorEvent));
-
         var pollTimer = new Timer.Timer();
         pollTimer.start(method(:onPollTimer), POLL_INTERVAL_MS, true);
         _pollTimer = pollTimer;
@@ -78,8 +78,6 @@ class SwimApp extends Application.AppBase {
             pollTimer.stop();
             _pollTimer = null;
         }
-
-        Sensor.enableSensorEvents(null);
 
         // Ensure an active recording session is cleanly stopped if the OS terminates the app
         var session = _session;
@@ -96,22 +94,9 @@ class SwimApp extends Application.AppBase {
     }
 
     // -------------------------------------------------------------------------
-    // Sensor & Polling Callbacks
+    // Lightweight 1 Hz Polling Callback
     // -------------------------------------------------------------------------
 
-    //! Live sensor callback keeping compass heading fresh and feeding HR fallback.
-    public function onSensorEvent(sensorInfo as Sensor.Info) as Void {
-        var heading = sensorInfo.heading;
-        if (heading != null) {
-            _latestHeadingRad = heading;
-            if (_sessionState == SESSION_ACTIVE) {
-                _filter.recordHeadingSample(heading);
-            }
-        }
-    }
-
-    //! Periodic 500ms tick: tracks active swim duration, samples HR/heading,
-    //! intercepts native lap increments, and refreshes the Venu 3 display.
     public function onPollTimer() as Void {
         if (_sessionState != SESSION_ACTIVE) {
             return;
@@ -120,24 +105,12 @@ class SwimApp extends Application.AppBase {
         var actInfo = Activity.getActivityInfo();
         updateActiveElapsedMs(actInfo);
 
-        // 1. Sample Heart Rate continuously from Activity.Info (with Sensor.Info fallback)
-        var hr = null;
+        // 1. Sample Heart Rate passively from Activity.Info (zero extra Sensor API load)
         if (actInfo != null && actInfo.currentHeartRate != null) {
-            hr = actInfo.currentHeartRate;
-        } else {
-            var sInfo = Sensor.getInfo();
-            var sensorHr = sInfo.heartRate;
-            if (sensorHr != null) {
-                hr = sensorHr;
-            }
+            _filter.recordHeartRateSample(actInfo.currentHeartRate);
         }
-        _filter.recordHeartRateSample(hr);
 
-        // 2. Sample current compass heading (Sensor.Info.heading in radians)
-        var headingRad = readCurrentHeadingRad();
-        _filter.recordHeadingSample(headingRad);
-
-        // 3. Intercept native lap-swimming engine lap completions via elapsedDistance deltas
+        // 2. Intercept native lap-swimming engine lap completions via elapsedDistance deltas
         if (actInfo != null && actInfo.elapsedDistance != null) {
             var nativeDist = actInfo.elapsedDistance as Float;
             var deltaDist = nativeDist - _lastNativeDistanceMeters;
@@ -158,22 +131,15 @@ class SwimApp extends Application.AppBase {
                 _lastNativeDistanceMeters = nativeDist;
                 _lastNativeLapActiveMs = _activeElapsedMs;
 
-                var anyCommitted = false;
                 for (var i = 0; i < lapCount; i++) {
-                    var result = _filter.onNativeLapEvent(perLapDurationSec, headingRad);
-                    if (result == SwimSanityFilter.RESULT_ACCEPTED ||
-                        result == SwimSanityFilter.RESULT_MERGED_ACCEPTED) {
-                        anyCommitted = true;
-                    }
+                    _filter.onNativeLapEvent(perLapDurationSec);
                 }
 
-                if (anyCommitted) {
-                    vibrateShort();
-                }
+                // Update FIT summary fields only when a native length event actually arrived
+                syncFitFields();
             }
         }
 
-        syncFitFields();
         WatchUi.requestUpdate();
     }
 
@@ -181,7 +147,6 @@ class SwimApp extends Application.AppBase {
     // Session Lifecycle Controls (Driven by Physical Buttons)
     // -------------------------------------------------------------------------
 
-    //! Start a new pool-swimming recording session with native lap engine + developer FIT fields.
     public function startSession() as Void {
         if (_sessionState != SESSION_READY) {
             return;
@@ -230,21 +195,26 @@ class SwimApp extends Application.AppBase {
             }
         );
 
+        _fitNativeLaps = session.createField(
+            "native_laps",
+            FIT_FIELD_NATIVE_LAPS_ID,
+            FitContributor.DATA_TYPE_UINT16,
+            {
+                :mesgType => FitContributor.MESG_TYPE_SESSION,
+                :units => "laps"
+            }
+        );
+
         _session = session;
         syncFitFields();
 
         session.start();
         _sessionState = SESSION_ACTIVE;
 
-        // Anchor initial heading if compass is already settled
-        _filter.recordHeadingSample(readCurrentHeadingRad());
-
         vibrateShort();
         WatchUi.requestUpdate();
     }
 
-    //! Pause active swim session: halts recording timer, suspends phantom-lap filter,
-    //! and marks the next lap upon resume as a post-rest lap.
     public function pauseSession() as Void {
         if (_sessionState != SESSION_ACTIVE) {
             return;
@@ -266,13 +236,11 @@ class SwimApp extends Application.AppBase {
         WatchUi.requestUpdate();
     }
 
-    //! Resume a paused swim session and re-anchor native distance and compass heading.
     public function resumeSession() as Void {
         if (_sessionState != SESSION_PAUSED) {
             return;
         }
 
-        // Sync native distance baseline so any motion during rest cannot leak as a lap
         var actInfo = Activity.getActivityInfo();
         if (actInfo != null && actInfo.elapsedDistance != null) {
             _lastNativeDistanceMeters = actInfo.elapsedDistance as Float;
@@ -285,14 +253,13 @@ class SwimApp extends Application.AppBase {
             session.start();
         }
 
-        _filter.onResume(readCurrentHeadingRad());
+        _filter.onResume();
         _sessionState = SESSION_ACTIVE;
 
         vibrateShort();
         WatchUi.requestUpdate();
     }
 
-    //! Finalize developer FIT fields, save the recorded FIT activity, and exit the app.
     public function saveAndExit() as Void {
         syncFitFields();
 
@@ -309,7 +276,6 @@ class SwimApp extends Application.AppBase {
         System.exit();
     }
 
-    //! Discard the recorded FIT activity and exit the app.
     public function discardAndExit() as Void {
         var session = _session;
         if (session != null) {
@@ -401,21 +367,12 @@ class SwimApp extends Application.AppBase {
         _lastTickSystemMs = nowMs;
     }
 
-    private function readCurrentHeadingRad() as Float? {
-        var sInfo = Sensor.getInfo();
-        var heading = sInfo.heading;
-        if (heading != null) {
-            _latestHeadingRad = heading;
-            return heading;
-        }
-        return _latestHeadingRad;
-    }
-
-    //! Push latest cleaned session totals into the three FitContributor MESG_TYPE_SESSION fields.
+    //! Push latest cleaned session totals into the FitContributor MESG_TYPE_SESSION fields.
     private function syncFitFields() as Void {
         var cleanDist = _filter.getValidDistanceMeters();
         var cleanLaps = _filter.getValidLaps();
         var cleanAvgPace = _filter.getAveragePaceSecPer100m(getActiveElapsedSeconds());
+        var nativeLaps = _filter.getNativeLapCount();
 
         var fDist = _fitCleanDistance;
         if (fDist != null) {
@@ -430,6 +387,11 @@ class SwimApp extends Application.AppBase {
         var fPace = _fitCleanAvgPace;
         if (fPace != null) {
             fPace.setData(cleanAvgPace);
+        }
+
+        var fNative = _fitNativeLaps;
+        if (fNative != null) {
+            fNative.setData(nativeLaps);
         }
     }
 

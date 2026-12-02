@@ -8,7 +8,7 @@
         entry="SwimApp"
         launcherIcon="@Drawables.LauncherIcon"
         minApiLevel="5.0.0"
-        version="1.0.0">
+        version="1.1.0">
 
         <iq:products>
             <iq:product id="venu3"/>
@@ -17,7 +17,6 @@
         <iq:permissions>
             <iq:uses-permission id="Fit"/>
             <iq:uses-permission id="FitContributor"/>
-            <iq:uses-permission id="Sensor"/>
         </iq:permissions>
 
         <iq:languages>

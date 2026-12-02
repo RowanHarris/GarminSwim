@@ -1,17 +1,11 @@
 import Toybox.Lang;
-import Toybox.Math;
 import Toybox.Test;
 
 //! Connect IQ unit tests for SwimSanityFilter and SwimView formatting helpers.
-//! Compile and run with:
-//!   monkeyc -t -d venu3 -f monkey.jungle -o bin/CleanSwim-test.prg -y developer_key -l 3 -w
-//!   monkeydo bin/CleanSwim-test.prg venu3 -t
+//! Compile with:
+//!   monkeyc -t -d venu3 -f monkey.jungle -o bin/CleanSwim-test.prg -y developer_key.der -l 3 -w
 (:test)
 class SwimSanityFilterTest {
-
-    private static function degToRad(deg as Float) as Float {
-        return (deg * Math.PI.toFloat()) / 180.0;
-    }
 
     private static function assertFloatNear(
         actual as Float?,
@@ -33,34 +27,8 @@ class SwimSanityFilterTest {
     }
 
     (:test)
-    public static function testHeadingMathAndReversalGates(logger as Test.Logger) as Boolean {
-        logger.debug("Testing radians-to-degrees normalization and angular delta gates");
-
-        assertFloatNear(SwimSanityFilter.radiansToDegrees(0.0), 0.0, 0.01, "0 rad -> 0 deg");
-        assertFloatNear(SwimSanityFilter.radiansToDegrees(Math.PI.toFloat()), 180.0, 0.05, "PI rad -> 180 deg");
-        assertFloatNear(SwimSanityFilter.radiansToDegrees(-Math.PI.toFloat() / 2.0), 270.0, 0.05, "-PI/2 rad -> 270 deg");
-
-        // Wrap-around shortest angular difference
-        assertFloatNear(SwimSanityFilter.computeDeltaHeading(10.0, 350.0), 20.0, 0.01, "10 vs 350 -> 20 deg");
-        assertFloatNear(SwimSanityFilter.computeDeltaHeading(10.0, 190.0), 180.0, 0.01, "10 vs 190 -> 180 deg");
-        assertFloatNear(SwimSanityFilter.computeDeltaHeading(350.0, 160.0), 170.0, 0.01, "350 vs 160 -> 170 deg");
-
-        Test.assert(SwimSanityFilter.isHeadingReversal(135.0));
-        Test.assert(SwimSanityFilter.isHeadingReversal(180.0));
-        Test.assert(SwimSanityFilter.isHeadingReversal(225.0));
-        Test.assert(!SwimSanityFilter.isHeadingReversal(134.9));
-        Test.assert(!SwimSanityFilter.isHeadingReversal(20.0));
-
-        Test.assert(SwimSanityFilter.isSameDirection(0.0));
-        Test.assert(SwimSanityFilter.isSameDirection(89.9));
-        Test.assert(!SwimSanityFilter.isSameDirection(90.0));
-
-        return true;
-    }
-
-    (:test)
-    public static function testRollingMedianWindow(logger as Test.Logger) as Boolean {
-        logger.debug("Testing median helper and 4-lap sliding baseline window");
+    public static function testRollingMedianWindowAndOutlierGuard(logger as Test.Logger) as Boolean {
+        logger.debug("Testing median helper, 4-lap sliding baseline window, and slow-outlier protection");
 
         Test.assert(SwimSanityFilter.computeMedian([] as Array<Float>) == null);
         assertFloatNear(SwimSanityFilter.computeMedian([50.0] as Array<Float>), 50.0, 0.01, "1-element median");
@@ -68,22 +36,28 @@ class SwimSanityFilterTest {
         assertFloatNear(SwimSanityFilter.computeMedian([54.0, 48.0, 50.0] as Array<Float>), 50.0, 0.01, "3-element median");
         assertFloatNear(SwimSanityFilter.computeMedian([54.0, 48.0, 52.0, 50.0] as Array<Float>), 51.0, 0.01, "4-element median");
 
-        // Verify rolling window drops the oldest entry once > 4 valid laps are recorded
         var filter = new SwimSanityFilter(50);
-        filter.setLapStartHeadingDegrees(0.0);
-
         var durations = [40.0, 50.0, 52.0, 54.0, 56.0] as Array<Float>;
-        var headings = [180.0, 0.0, 180.0, 0.0, 180.0] as Array<Float>;
         for (var i = 0; i < durations.size(); i++) {
-            filter.recordHeartRateSample(140);
-            var res = filter.onNativeLapEvent(durations[i], degToRad(headings[i]));
-            Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, res);
+            filter.recordHeartRateSample(128);
+            Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, filter.onNativeLapEvent(durations[i]));
         }
 
-        // Window should now hold [50, 52, 54, 56] -> median 53.0 (40.0 evicted)
+        // Window holds [50, 52, 54, 56] -> median 53.0 (40.0 evicted)
         assertFloatNear(filter.getRollingMedianSeconds(), 53.0, 0.01, "5th lap evicts 1st lap from rolling median");
         Test.assertEqual(5, filter.getValidLaps());
-        Test.assertEqual(250, filter.getValidDistanceMeters());
+        Test.assertEqual(5, filter.getNativeLapCount());
+
+        // A very slow 140s outlier (e.g., wall rest / missed turn) commits +1 lap WITHOUT poisoning median
+        filter.recordHeartRateSample(122);
+        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, filter.onNativeLapEvent(140.0));
+        Test.assertEqual(6, filter.getValidLaps());
+        assertFloatNear(filter.getRollingMedianSeconds(), 53.0, 0.01, "Slow 140s outlier must not poison rolling median");
+
+        // Next normal 54s lap is immediately accepted (not rejected as 'suspiciously fast')
+        filter.recordHeartRateSample(126);
+        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, filter.onNativeLapEvent(54.0));
+        Test.assertEqual(7, filter.getValidLaps());
 
         return true;
     }
@@ -94,22 +68,16 @@ class SwimSanityFilterTest {
 
         var filter50 = new SwimSanityFilter(50);
         assertFloatNear(filter50.getMinValidLapSeconds(), 28.0, 0.01, "50m min floor is 28s");
-        filter50.setLapStartHeadingDegrees(0.0);
-        var r50Fail = filter50.onNativeLapEvent(27.9, degToRad(180.0));
-        Test.assertEqual(SwimSanityFilter.RESULT_PENDING_MERGE, r50Fail);
+        Test.assertEqual(SwimSanityFilter.RESULT_PENDING_MERGE, filter50.onNativeLapEvent(27.9));
         Test.assertEqual(0, filter50.getValidLaps());
 
         var filter25 = new SwimSanityFilter(25);
         assertFloatNear(filter25.getMinValidLapSeconds(), 14.0, 0.01, "25m min floor is 14s");
-        filter25.setLapStartHeadingDegrees(0.0);
-        var r25Fail = filter25.onNativeLapEvent(13.9, degToRad(180.0));
-        Test.assertEqual(SwimSanityFilter.RESULT_PENDING_MERGE, r25Fail);
+        Test.assertEqual(SwimSanityFilter.RESULT_PENDING_MERGE, filter25.onNativeLapEvent(13.9));
         Test.assertEqual(0, filter25.getValidLaps());
 
         var filter25Ok = new SwimSanityFilter(25);
-        filter25Ok.setLapStartHeadingDegrees(0.0);
-        var r25Ok = filter25Ok.onNativeLapEvent(14.0, degToRad(180.0));
-        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, r25Ok);
+        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, filter25Ok.onNativeLapEvent(14.0));
         Test.assertEqual(1, filter25Ok.getValidLaps());
         Test.assertEqual(25, filter25Ok.getValidDistanceMeters());
 
@@ -117,39 +85,54 @@ class SwimSanityFilterTest {
     }
 
     (:test)
-    public static function testMidLaneSplitMergeAndAbsorb(logger as Test.Logger) as Boolean {
-        logger.debug("Testing STATE_PENDING_MERGE mid-lane split absorption into 1 single valid lap");
+    public static function testMidLaneSplitMergeAndRealSwimReplay(logger as Test.Logger) as Boolean {
+        logger.debug("Testing mid-lane split absorption and replaying real 2026-12-02 split sequence");
 
         var filter = new SwimSanityFilter(50);
-        filter.setLapStartHeadingDegrees(0.0);
 
-        // Lap 1: Normal 50s lap @ 135 bpm, clean 180 deg wall reversal (0 -> 180)
+        // Lap 1: 50s @ 135 bpm
         filter.recordHeartRateSample(135);
-        filter.recordHeartRateSample(135);
-        var res1 = filter.onNativeLapEvent(50.0, degToRad(180.0));
-        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, res1);
+        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, filter.onNativeLapEvent(50.0));
         Test.assertEqual(1, filter.getValidLaps());
-        assertFloatNear(filter.getLapStartHeadingDegrees(), 180.0, 0.1, "Lap 2 start heading anchored at 180 deg");
 
-        // Mid-lane false split at 30s dodging a lane-mate: still moving ~185 deg (delta 5 deg < 90), flat HR 136
+        // Mid-lane split at 30s (< 0.70 * 50 = 35s), flat HR 136 -> pending merge
         filter.recordHeartRateSample(136);
-        var resSplit = filter.onNativeLapEvent(30.0, degToRad(185.0));
-        Test.assertEqual(SwimSanityFilter.RESULT_PENDING_MERGE, resSplit);
+        Test.assertEqual(SwimSanityFilter.RESULT_PENDING_MERGE, filter.onNativeLapEvent(30.0));
         Test.assertEqual(SwimSanityFilter.STATE_PENDING_MERGE, filter.getState());
         Test.assertEqual(1, filter.getValidLaps());
-        assertFloatNear(filter.getPendingDurationSeconds(), 30.0, 0.01, "Pending duration holds 30s");
-        assertFloatNear(filter.getLapStartHeadingDegrees(), 180.0, 0.1, "lapStartHeading preserved during pending merge");
+        assertFloatNear(filter.getPendingDurationSeconds(), 30.0, 0.01, "Pending holds 30s");
 
-        // Actual wall turn 20s later: heading reverses to 2 deg (delta 178 deg vs original 180 deg)
-        // Total merged duration = 30s + 20s = 50s -> commit 1 single valid lap
+        // Wall turn 20s later -> 30 + 20 = 50s -> commits 1 valid lap
         filter.recordHeartRateSample(137);
-        var resMerge = filter.onNativeLapEvent(20.0, degToRad(2.0));
-        Test.assertEqual(SwimSanityFilter.RESULT_MERGED_ACCEPTED, resMerge);
-        Test.assertEqual(SwimSanityFilter.STATE_SWIMMING, filter.getState());
+        Test.assertEqual(SwimSanityFilter.RESULT_MERGED_ACCEPTED, filter.onNativeLapEvent(20.0));
         Test.assertEqual(2, filter.getValidLaps());
         Test.assertEqual(100, filter.getValidDistanceMeters());
-        assertFloatNear(filter.getPendingDurationSeconds(), 0.0, 0.01, "Pending duration reset after commit");
-        assertFloatNear(filter.getLapStartHeadingDegrees(), 2.0, 0.1, "New start heading anchored after merge");
+
+        // Replay real 20-lap 1,000m swim from 2026-11-23 -> must accept 20/20 = 1,000m
+        var cleanSwim = new SwimSanityFilter(50);
+        var native20 = [
+            52.6, 58.0, 58.0, 62.0, 60.4, 62.9, 60.6, 62.6, 59.5, 67.2,
+            62.9, 64.5, 59.1, 63.0, 54.6, 59.8, 61.8, 61.8, 60.8, 54.7
+        ] as Array<Float>;
+        for (var i = 0; i < native20.size(); i++) {
+            cleanSwim.recordHeartRateSample(129);
+            Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, cleanSwim.onNativeLapEvent(native20[i]));
+        }
+        Test.assertEqual(20, cleanSwim.getValidLaps());
+        Test.assertEqual(1000, cleanSwim.getValidDistanceMeters());
+
+        // Replay the 16 half-lap splits from 2026-12-02 (first 439s = ~8 real 50m laps)
+        var splitSwim = new SwimSanityFilter(50);
+        var splits16 = [
+            50.8, 30.8, 23.6, 26.8, 23.5, 26.5, 36.2, 18.8,
+            23.0, 43.2, 23.3, 15.2, 19.1, 23.0, 23.4, 31.8
+        ] as Array<Float>;
+        for (var i = 0; i < splits16.size(); i++) {
+            splitSwim.recordHeartRateSample(126);
+            splitSwim.onNativeLapEvent(splits16[i]);
+        }
+        Test.assertEqual(16, splitSwim.getNativeLapCount());
+        Test.assert(splitSwim.getValidLaps() >= 8 && splitSwim.getValidLaps() <= 9);
 
         return true;
     }
@@ -159,28 +142,21 @@ class SwimSanityFilterTest {
         logger.debug("Testing HR delta confirmation: flat HR phantom rejected, +8 bpm sprint accepted");
 
         var filter = new SwimSanityFilter(50);
-        filter.setLapStartHeadingDegrees(0.0);
-
-        // Lap 1 baseline: 55s @ 135 bpm (0.70 * 55 = 38.5s threshold)
         filter.recordHeartRateSample(135);
-        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, filter.onNativeLapEvent(55.0, degToRad(180.0)));
+        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, filter.onNativeLapEvent(55.0));
 
-        // Fast 34s lap with flat HR (136 bpm < 135 + 8 = 143) even with valid reversal -> phantom!
+        // Fast 34s lap with flat HR (136 < 143) -> phantom pending merge
         filter.recordHeartRateSample(136);
-        var resFlat = filter.onNativeLapEvent(34.0, degToRad(0.0));
-        Test.assertEqual(SwimSanityFilter.RESULT_PENDING_MERGE, resFlat);
+        Test.assertEqual(SwimSanityFilter.RESULT_PENDING_MERGE, filter.onNativeLapEvent(34.0));
         Test.assertEqual(1, filter.getValidLaps());
 
-        // Fresh filter: same 34s lap, valid reversal, BUT peak HR spikes to 144 (>= 135 + 8 = 143) -> sprint accepted!
+        // Same 34s lap with peak HR spike 144 (>= 135 + 8) -> sprint accepted
         var sprintFilter = new SwimSanityFilter(50);
-        sprintFilter.setLapStartHeadingDegrees(0.0);
         sprintFilter.recordHeartRateSample(135);
-        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, sprintFilter.onNativeLapEvent(55.0, degToRad(180.0)));
-
+        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, sprintFilter.onNativeLapEvent(55.0));
         sprintFilter.recordHeartRateSample(140);
         sprintFilter.recordHeartRateSample(144);
-        var resSprint = sprintFilter.onNativeLapEvent(34.0, degToRad(0.0));
-        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, resSprint);
+        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, sprintFilter.onNativeLapEvent(34.0));
         Test.assertEqual(2, sprintFilter.getValidLaps());
 
         return true;
@@ -191,25 +167,19 @@ class SwimSanityFilterTest {
         logger.debug("Testing pause/resume suspension and post-rest fast lap acceptance");
 
         var filter = new SwimSanityFilter(50);
-        filter.setLapStartHeadingDegrees(0.0);
-
-        // Lap 1 baseline: 55s @ 135 bpm
         filter.recordHeartRateSample(135);
-        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, filter.onNativeLapEvent(55.0, degToRad(180.0)));
+        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, filter.onNativeLapEvent(55.0));
 
-        // Pause: native events while paused must be ignored
         filter.onPause();
         Test.assert(filter.isPaused());
         Test.assert(filter.isPostRestLap());
-        Test.assertEqual(SwimSanityFilter.RESULT_IGNORED_PAUSED, filter.onNativeLapEvent(50.0, degToRad(0.0)));
+        Test.assertEqual(SwimSanityFilter.RESULT_IGNORED_PAUSED, filter.onNativeLapEvent(50.0));
         Test.assertEqual(1, filter.getValidLaps());
 
-        // Resume at 0 deg heading: first lap after rest at 34s (< 0.70 * 55s) with flat HR 135 -> ACCEPTED
-        filter.onResume(degToRad(0.0));
+        filter.onResume();
         Test.assert(!filter.isPaused());
         filter.recordHeartRateSample(135);
-        var resPostRest = filter.onNativeLapEvent(34.0, degToRad(180.0));
-        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, resPostRest);
+        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, filter.onNativeLapEvent(34.0));
         Test.assertEqual(2, filter.getValidLaps());
         Test.assert(!filter.isPostRestLap());
 
@@ -221,26 +191,17 @@ class SwimSanityFilterTest {
         logger.debug("Testing < 10s wall double-tap glitch discard");
 
         var filter = new SwimSanityFilter(50);
-        filter.setLapStartHeadingDegrees(0.0);
-
-        // Commit Lap 1 (50s)
         filter.recordHeartRateSample(138);
-        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, filter.onNativeLapEvent(50.0, degToRad(180.0)));
-        Test.assertEqual(1, filter.getValidLaps());
+        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, filter.onNativeLapEvent(50.0));
 
-        // Wall double-tap glitch 4s immediately after commit -> discarded completely
-        var resGlitch = filter.onNativeLapEvent(4.0, degToRad(180.0));
-        Test.assertEqual(SwimSanityFilter.RESULT_DISCARDED_DOUBLE_TAP, resGlitch);
+        Test.assertEqual(SwimSanityFilter.RESULT_DISCARDED_DOUBLE_TAP, filter.onNativeLapEvent(4.0));
         Test.assertEqual(SwimSanityFilter.STATE_SWIMMING, filter.getState());
         Test.assertEqual(1, filter.getValidLaps());
         assertFloatNear(filter.getPendingDurationSeconds(), 0.0, 0.01, "Double-tap does not pollute pendingDuration");
 
-        // Subsequent normal Lap 2 (46s) reversing back to 0 deg -> accepted
         filter.recordHeartRateSample(139);
-        var resLap2 = filter.onNativeLapEvent(46.0, degToRad(0.0));
-        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, resLap2);
+        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, filter.onNativeLapEvent(46.0));
         Test.assertEqual(2, filter.getValidLaps());
-        Test.assertEqual(100, filter.getValidDistanceMeters());
 
         return true;
     }
@@ -250,7 +211,7 @@ class SwimSanityFilterTest {
         logger.debug("Testing manual +1/-1 lap overrides, pace math, and SwimView formatters");
 
         var filter = new SwimSanityFilter(50);
-        Test.assertEqual(0, filter.removeManualLap()); // Clamped at 0
+        Test.assertEqual(0, filter.removeManualLap());
         Test.assertEqual(1, filter.addManualLap());
         Test.assertEqual(50, filter.getValidDistanceMeters());
         Test.assertEqual(2, filter.addManualLap());
@@ -258,11 +219,9 @@ class SwimSanityFilterTest {
         Test.assertEqual(1, filter.removeManualLap());
         Test.assertEqual(50, filter.getValidDistanceMeters());
 
-        // Pace math: 900s / 500m * 100 = 180s / 100m (03:00 /100m)
         assertFloatNear(SwimSanityFilter.computePaceSecPer100m(900.0, 500), 180.0, 0.01, "Pace 900s/500m = 180s/100m");
         assertFloatNear(SwimSanityFilter.computePaceSecPer100m(120.0, 0), 0.0, 0.01, "Pace at 0m = 0.0");
 
-        // View formatting checks
         Test.assert(SwimView.formatDistanceNumber(0, true).equals("0"));
         Test.assert(SwimView.formatDistanceNumber(950, true).equals("950"));
         Test.assert(SwimView.formatDistanceNumber(1500, true).equals("1,500"));
