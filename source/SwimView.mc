@@ -17,6 +17,7 @@ class SwimView extends WatchUi.View {
 
     // High-contrast monochrome AMOLED palette (amber ring used strictly for PAUSED cue)
     private static const COLOR_PAUSED_RING as Number = 0xFFAA00;
+    private static const COLOR_PROVISIONAL_DIST as Number = 0xB0C4DE;
     private static const COLOR_DIVIDER as Number = 0x262626;
 
     // Large Venu 3 (454x454) scalable font sizes tuned for maximum goggle legibility
@@ -116,9 +117,11 @@ class SwimView extends WatchUi.View {
         dc.drawLine(divMargin, (height * 64) / 100, width - divMargin, (height * 64) / 100);
 
         // ---------------------------------------------------------------------
-        // Metric 1 (Top): Total Distance (validLaps * POOL_LENGTH_METERS)
+        // Metric 1 (Top): Total Distance (provisional +1 lap shown in cool silver
+        // right at the wall turn, locking to pure white once Garmin confirms)
         // ---------------------------------------------------------------------
-        var distMeters = _app.getValidDistanceMeters();
+        var distMeters = _app.getDisplayDistanceMeters();
+        var distColor = _app.isDistanceProvisional() ? COLOR_PROVISIONAL_DIST : Graphics.COLOR_WHITE;
         var distDigits = SwimView.formatDistanceNumber(distMeters, _usingVectorFonts);
         var distFont = (distMeters >= 10000) ? _fontDistanceLong : _fontDistance;
         var distY = (height * 24) / 100;
@@ -129,7 +132,8 @@ class SwimView extends WatchUi.View {
             distDigits,
             distFont,
             " m",
-            _fontDistanceUnit
+            _fontDistanceUnit,
+            distColor
         );
 
         // ---------------------------------------------------------------------
@@ -162,12 +166,13 @@ class SwimView extends WatchUi.View {
             paceDigits,
             _fontPace,
             " /100m",
-            _fontPaceUnit
+            _fontPaceUnit,
+            Graphics.COLOR_WHITE
         );
     }
 
     //! Draws a large primary numeric value paired with a smaller right-hand unit suffix,
-    //! both in pure white and horizontally centered as a single visual block.
+    //! horizontally centered as a single visual block.
     private function drawValueWithUnit(
         dc as Graphics.Dc,
         centerX as Number,
@@ -175,7 +180,8 @@ class SwimView extends WatchUi.View {
         valueText as String,
         valueFont as Graphics.FontType,
         unitText as String,
-        unitFont as Graphics.FontType
+        unitFont as Graphics.FontType,
+        textColor as Number
     ) as Void {
         var valDim = dc.getTextDimensions(valueText, valueFont);
         var unitDim = dc.getTextDimensions(unitText, unitFont);
@@ -188,7 +194,7 @@ class SwimView extends WatchUi.View {
         var totalWidth = valWidth + unitWidth;
         var startX = centerX - (totalWidth / 2);
 
-        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+        dc.setColor(textColor, Graphics.COLOR_TRANSPARENT);
         dc.drawText(
             startX,
             centerY,

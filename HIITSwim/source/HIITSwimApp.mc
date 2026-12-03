@@ -164,6 +164,12 @@ class HIITSwimApp extends Application.AppBase {
         }
 
         var actInfo = Activity.getActivityInfo();
+        if (_engine.isOpenSwimStage()) {
+            interceptNativeLaps(actInfo);
+            if (_filter.flushPendingOnStop()) {
+                _engine.setActiveOpenStageLaps(_filter.getValidLaps());
+            }
+        }
         var newStage = _engine.advanceStage();
 
         if (newStage == HIITWorkoutEngine.STAGE_COMPLETE) {

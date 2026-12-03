@@ -1,19 +1,7 @@
 import Toybox.Lang;
 import Toybox.Math;
 
-//! Phantom-lap filter for Garmin pool swimming.
-//!
-//! Evaluates every incoming native lap event through a two-state machine
-//! (STATE_SWIMMING / STATE_PENDING_MERGE) using:
-//!   1. Hard minimum single-lap floor (28s for 50m pool, 14s for 25m pool)
-//!   2. Rolling 4-lap median baseline + 0.70 relative drop gate (protected against
-//!      slow/outlier durations so the median never drifts upward)
-//!   3. Heart rate delta confirmation (+8 bpm peak over prior lap avg, or post-rest)
-//!   4. Mid-lane split merge/absorb and < 10s wall double-tap glitch discard
-//!
-//! Note: Instantaneous wrist compass heading is intentionally NOT used as a gate
-//! because a freestyle swimmer's wrist rotates 360 deg per stroke cycle and causes
-//! false rejections of genuine wall turns.
+//! Phantom-lap filter for Garmin pool swimming (synced with CleanSwim).
 class SwimSanityFilter {
 
     public static const POOL_LENGTH_METERS as Number = 50;
@@ -26,7 +14,9 @@ class SwimSanityFilter {
     public static const MAX_MEDIAN_OUTLIER_RATIO as Float = 1.45;
 
     public static const ROLLING_WINDOW_SIZE as Number = 4;
-    public static const RELATIVE_DROP_RATIO as Float = 0.70;
+    public static const RELATIVE_DROP_RATIO as Float = 0.62;
+    public static const MAX_CONFIRM_DELAY_CREDIT_SEC as Float = 20.0;
+    public static const MULTI_LAP_RECOVERY_RATIO as Float = 1.50;
     public static const HR_SPRINT_DELTA_BPM as Float = 8.0;
     public static const DOUBLE_TAP_GLITCH_SEC as Float = 10.0;
 
@@ -38,6 +28,7 @@ class SwimSanityFilter {
     public static const RESULT_PENDING_MERGE as Number = 2;
     public static const RESULT_DISCARDED_DOUBLE_TAP as Number = 3;
     public static const RESULT_IGNORED_PAUSED as Number = 4;
+    public static const RESULT_RECOVERED_TWO_LAPS as Number = 5;
 
     private var _poolLengthMeters as Number;
     private var _minValidLapSec as Float;
@@ -50,6 +41,7 @@ class SwimSanityFilter {
 
     private var _recentLapDurations as Array<Float>;
     private var _pendingDurationSec as Float;
+    private var _lastDelayCreditSec as Float;
 
     private var _lapHrSum as Number;
     private var _lapHrCount as Number;
@@ -73,6 +65,7 @@ class SwimSanityFilter {
 
         _recentLapDurations = [] as Array<Float>;
         _pendingDurationSec = 0.0;
+        _lastDelayCreditSec = 0.0;
 
         _lapHrSum = 0;
         _lapHrCount = 0;
@@ -93,6 +86,7 @@ class SwimSanityFilter {
 
         _recentLapDurations = [] as Array<Float>;
         _pendingDurationSec = 0.0;
+        _lastDelayCreditSec = 0.0;
 
         _lapHrSum = 0;
         _lapHrCount = 0;
@@ -154,11 +148,24 @@ class SwimSanityFilter {
         return (totalActiveSeconds / validDistanceMeters.toFloat()) * 100.0;
     }
 
+    public function flushPendingOnStop() as Boolean {
+        if (_state == STATE_PENDING_MERGE && passesHardFloor(_pendingDurationSec)) {
+            var pendingSec = _pendingDurationSec;
+            if (_filteredPhantomCount > 0) {
+                _filteredPhantomCount -= 1;
+            }
+            commitValidLap(pendingSec, false);
+            return true;
+        }
+        return false;
+    }
+
     public function onPause() as Void {
         _isPaused = true;
         _isPostRestLap = true;
         _state = STATE_SWIMMING;
         _pendingDurationSec = 0.0;
+        _lastDelayCreditSec = 0.0;
         _justCommittedValidLap = false;
         _discardedSinceCommitSec = 0.0;
         resetCurrentLapHeartRate();
@@ -190,7 +197,8 @@ class SwimSanityFilter {
         if (median == null) {
             return false;
         }
-        return durationSec < (RELATIVE_DROP_RATIO * median);
+        var effectiveDuration = durationSec + _lastDelayCreditSec;
+        return effectiveDuration < (RELATIVE_DROP_RATIO * median);
     }
 
     public function isHeartRateSprintConfirmed() as Boolean {
@@ -224,13 +232,27 @@ class SwimSanityFilter {
         var wasPendingMerge = (_state == STATE_PENDING_MERGE);
         var candidateDuration = wasPendingMerge ? (_pendingDurationSec + lapDurationSec) : lapDurationSec;
 
+        if (wasPendingMerge && passesHardFloor(_pendingDurationSec) && passesHardFloor(lapDurationSec)) {
+            var median = getRollingMedianSeconds();
+            if (median != null && candidateDuration >= (median * MULTI_LAP_RECOVERY_RATIO)) {
+                var avgEach = candidateDuration / 2.0;
+                if (_filteredPhantomCount > 0) {
+                    _filteredPhantomCount -= 1;
+                }
+                commitValidLap(avgEach, true);
+                commitValidLap(avgEach, false);
+                return RESULT_RECOVERED_TWO_LAPS;
+            }
+        }
+
         if (evaluateCandidateLap(candidateDuration)) {
-            commitValidLap(candidateDuration);
+            commitValidLap(candidateDuration, true);
             return wasPendingMerge ? RESULT_MERGED_ACCEPTED : RESULT_ACCEPTED;
         }
 
         _state = STATE_PENDING_MERGE;
         _pendingDurationSec = candidateDuration;
+        _lastDelayCreditSec = 0.0;
         _filteredPhantomCount += 1;
         return RESULT_PENDING_MERGE;
     }
@@ -249,7 +271,9 @@ class SwimSanityFilter {
         return true;
     }
 
-    private function commitValidLap(durationSec as Float) as Void {
+    private function commitValidLap(durationSec as Float, updateDelayCredit as Boolean) as Void {
+        var prevMedian = getRollingMedianSeconds();
+
         _validLaps += 1;
         _state = STATE_SWIMMING;
         _pendingDurationSec = 0.0;
@@ -257,10 +281,18 @@ class SwimSanityFilter {
         _justCommittedValidLap = true;
         _discardedSinceCommitSec = 0.0;
 
+        _lastDelayCreditSec = 0.0;
+        if (updateDelayCredit && prevMedian != null && durationSec > prevMedian) {
+            var excess = durationSec - prevMedian;
+            if (excess > MAX_CONFIRM_DELAY_CREDIT_SEC) {
+                excess = MAX_CONFIRM_DELAY_CREDIT_SEC;
+            }
+            _lastDelayCreditSec = excess;
+        }
+
         var shouldUpdateMedian = (durationSec <= _maxMedianLapSec);
-        var currentMedian = getRollingMedianSeconds();
-        if (shouldUpdateMedian && currentMedian != null) {
-            if (durationSec > (currentMedian * MAX_MEDIAN_OUTLIER_RATIO)) {
+        if (shouldUpdateMedian && prevMedian != null) {
+            if (durationSec > (prevMedian * MAX_MEDIAN_OUTLIER_RATIO)) {
                 shouldUpdateMedian = false;
             }
         }
@@ -298,6 +330,7 @@ class SwimSanityFilter {
         _validLaps += 1;
         _state = STATE_SWIMMING;
         _pendingDurationSec = 0.0;
+        _lastDelayCreditSec = 0.0;
         _isPostRestLap = false;
         _justCommittedValidLap = false;
         _discardedSinceCommitSec = 0.0;

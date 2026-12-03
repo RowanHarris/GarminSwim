@@ -1,6 +1,7 @@
 import Toybox.Activity;
 import Toybox.ActivityRecording;
 import Toybox.Application;
+import Toybox.Application.Storage;
 import Toybox.Attention;
 import Toybox.FitContributor;
 import Toybox.Lang;
@@ -16,13 +17,17 @@ import Toybox.WatchUi;
 //!     without opening extra Toybox.Sensor / magnetometer listeners
 //!   - Polls Activity.getActivityInfo() at a lightweight 1 Hz cadence
 //!   - Writes FitContributor session fields only on state/lap changes (never every tick)
-//!   - Suppresses automatic mid-swim lap vibrations so the motor cannot inject G-spikes
-//!     into the accelerometer during wall push-offs
+//!   - Flushes final-lap native distance deltas synchronously AND for 3s after Pause/Stop
+//!     so the final 50m is never clipped when you press Stop at the wall
+//!   - Displays a self-correcting provisional +1 lap right at the turn (soft silver tint)
+//!     that locks into bright white the moment Garmin confirms the length 4-8s later
 class SwimApp extends Application.AppBase {
 
     public static const SESSION_READY as Number = 0;
     public static const SESSION_ACTIVE as Number = 1;
     public static const SESSION_PAUSED as Number = 2;
+
+    private static const STORAGE_KEY_TYPICAL_LAP_SEC as String = "cs_typical_lap_sec";
 
     // Developer FIT field IDs matching resources/fitcontributions/fitContributions.xml
     private static const FIT_FIELD_CLEAN_DISTANCE_ID as Number = 0;
@@ -32,6 +37,10 @@ class SwimApp extends Application.AppBase {
 
     // Lightweight 1 Hz cadence matching native Garmin Pool Swim display updates
     private static const POLL_INTERVAL_MS as Number = 1000;
+
+    // Provisional turn display thresholds (ratio of expected single-lap duration)
+    private static const PROVISIONAL_SHOW_RATIO as Float = 0.90;
+    private static const PROVISIONAL_MAX_RATIO as Float = 2.10;
 
     private var _filter as SwimSanityFilter;
     private var _session as ActivityRecording.Session?;
@@ -47,6 +56,8 @@ class SwimApp extends Application.AppBase {
     private var _lastNativeLapActiveMs as Number;
     private var _activeElapsedMs as Number;
     private var _lastTickSystemMs as Number?;
+    private var _savedTypicalLapSec as Float?;
+    private var _pauseFlushChecksRemaining as Number;
 
     public function initialize() {
         AppBase.initialize();
@@ -64,6 +75,8 @@ class SwimApp extends Application.AppBase {
         _lastNativeLapActiveMs = 0;
         _activeElapsedMs = 0;
         _lastTickSystemMs = null;
+        _savedTypicalLapSec = loadSavedTypicalLapSec();
+        _pauseFlushChecksRemaining = 0;
     }
 
     public function onStart(state as Dictionary?) as Void {
@@ -82,8 +95,10 @@ class SwimApp extends Application.AppBase {
         // Ensure an active recording session is cleanly stopped if the OS terminates the app
         var session = _session;
         if (session != null && session.isRecording()) {
-            syncFitFields();
             session.stop();
+            processNativeDistanceDelta(Activity.getActivityInfo(), true);
+            _filter.flushPendingOnStop();
+            syncFitFields();
         }
     }
 
@@ -98,6 +113,21 @@ class SwimApp extends Application.AppBase {
     // -------------------------------------------------------------------------
 
     public function onPollTimer() as Void {
+        if (_sessionState == SESSION_PAUSED) {
+            // For 3 seconds after pressing Stop/Pause, catch any final-lap distance flush
+            // emitted asynchronously by Garmin's swim engine upon session.stop().
+            if (_pauseFlushChecksRemaining > 0) {
+                _pauseFlushChecksRemaining -= 1;
+                if (processNativeDistanceDelta(Activity.getActivityInfo(), true)) {
+                    _filter.flushPendingOnStop();
+                    persistTypicalLapSec();
+                    syncFitFields();
+                    WatchUi.requestUpdate();
+                }
+            }
+            return;
+        }
+
         if (_sessionState != SESSION_ACTIVE) {
             return;
         }
@@ -111,33 +141,8 @@ class SwimApp extends Application.AppBase {
         }
 
         // 2. Intercept native lap-swimming engine lap completions via elapsedDistance deltas
-        if (actInfo != null && actInfo.elapsedDistance != null) {
-            var nativeDist = actInfo.elapsedDistance as Float;
-            var deltaDist = nativeDist - _lastNativeDistanceMeters;
-            var poolLen = _filter.getPoolLengthMeters().toFloat();
-
-            if (deltaDist >= (poolLen * 0.5)) {
-                var lapCount = Math.round(deltaDist / poolLen).toNumber();
-                if (lapCount < 1) {
-                    lapCount = 1;
-                }
-
-                var elapsedSinceLastLapMs = _activeElapsedMs - _lastNativeLapActiveMs;
-                if (elapsedSinceLastLapMs < 0) {
-                    elapsedSinceLastLapMs = 0;
-                }
-                var perLapDurationSec = (elapsedSinceLastLapMs.toFloat() / 1000.0) / lapCount.toFloat();
-
-                _lastNativeDistanceMeters = nativeDist;
-                _lastNativeLapActiveMs = _activeElapsedMs;
-
-                for (var i = 0; i < lapCount; i++) {
-                    _filter.onNativeLapEvent(perLapDurationSec);
-                }
-
-                // Update FIT summary fields only when a native length event actually arrived
-                syncFitFields();
-            }
+        if (processNativeDistanceDelta(actInfo, false)) {
+            syncFitFields();
         }
 
         WatchUi.requestUpdate();
@@ -157,6 +162,7 @@ class SwimApp extends Application.AppBase {
         _lastNativeLapActiveMs = 0;
         _activeElapsedMs = 0;
         _lastTickSystemMs = System.getTimer();
+        _pauseFlushChecksRemaining = 0;
 
         var session = ActivityRecording.createSession({
             :name => "Pool Swim",
@@ -223,13 +229,20 @@ class SwimApp extends Application.AppBase {
         updateActiveElapsedMs(Activity.getActivityInfo());
         _lastTickSystemMs = null;
 
+        // Stop session FIRST so Garmin's native swim engine flushes the final in-progress
+        // length into ActivityInfo.elapsedDistance, then ingest any newly flushed length.
         var session = _session;
         if (session != null && session.isRecording()) {
             session.stop();
         }
 
+        processNativeDistanceDelta(Activity.getActivityInfo(), true);
+        _filter.flushPendingOnStop();
+        persistTypicalLapSec();
+
         _filter.onPause();
         _sessionState = SESSION_PAUSED;
+        _pauseFlushChecksRemaining = 3;
         syncFitFields();
 
         vibrateDouble();
@@ -240,6 +253,8 @@ class SwimApp extends Application.AppBase {
         if (_sessionState != SESSION_PAUSED) {
             return;
         }
+
+        _pauseFlushChecksRemaining = 0;
 
         var actInfo = Activity.getActivityInfo();
         if (actInfo != null && actInfo.elapsedDistance != null) {
@@ -261,15 +276,21 @@ class SwimApp extends Application.AppBase {
     }
 
     public function saveAndExit() as Void {
-        syncFitFields();
+        _pauseFlushChecksRemaining = 0;
 
         var session = _session;
         if (session != null) {
             if (session.isRecording()) {
                 session.stop();
             }
+            processNativeDistanceDelta(Activity.getActivityInfo(), true);
+            _filter.flushPendingOnStop();
+            persistTypicalLapSec();
+            syncFitFields();
             session.save();
             _session = null;
+        } else {
+            syncFitFields();
         }
 
         _sessionState = SESSION_READY;
@@ -277,6 +298,7 @@ class SwimApp extends Application.AppBase {
     }
 
     public function discardAndExit() as Void {
+        _pauseFlushChecksRemaining = 0;
         var session = _session;
         if (session != null) {
             if (session.isRecording()) {
@@ -329,8 +351,34 @@ class SwimApp extends Application.AppBase {
         return _filter;
     }
 
+    //! Confirmed valid distance (strictly used for saved FIT data & paused/final totals).
     public function getValidDistanceMeters() as Number {
         return _filter.getValidDistanceMeters();
+    }
+
+    //! Returns true while actively swimming right at/just past a turn before Garmin's
+    //! native engine finishes its 4-8s post-turn stroke confirmation.
+    public function isDistanceProvisional() as Boolean {
+        if (_sessionState != SESSION_ACTIVE) {
+            return false;
+        }
+        var expectedSec = getExpectedLapSeconds();
+        if (expectedSec == null || expectedSec <= 0.0) {
+            return false;
+        }
+        var sinceLastSec = (_activeElapsedMs - _lastNativeLapActiveMs).toFloat() / 1000.0;
+        return (sinceLastSec >= (expectedSec * PROVISIONAL_SHOW_RATIO)) &&
+               (sinceLastSec <= (expectedSec * PROVISIONAL_MAX_RATIO));
+    }
+
+    //! Display distance: shows +1 provisional lap at the turn during active swimming,
+    //! automatically self-correcting back to confirmed distance on confirmation or pause.
+    public function getDisplayDistanceMeters() as Number {
+        var confirmed = _filter.getValidDistanceMeters();
+        if (isDistanceProvisional()) {
+            return confirmed + _filter.getPoolLengthMeters();
+        }
+        return confirmed;
     }
 
     public function getActiveElapsedSeconds() as Float {
@@ -344,6 +392,84 @@ class SwimApp extends Application.AppBase {
     // -------------------------------------------------------------------------
     // Internal Helpers
     // -------------------------------------------------------------------------
+
+    //! Checks ActivityInfo.elapsedDistance for newly completed native lengths.
+    //! When allowWhilePaused is true (post-stop flush), temporarily unpauses the filter
+    //! only if a real native distance jump occurred on session.stop().
+    private function processNativeDistanceDelta(actInfo as Activity.Info?, allowWhilePaused as Boolean) as Boolean {
+        if (actInfo == null || actInfo.elapsedDistance == null) {
+            return false;
+        }
+
+        var nativeDist = actInfo.elapsedDistance as Float;
+        var deltaDist = nativeDist - _lastNativeDistanceMeters;
+        var poolLen = _filter.getPoolLengthMeters().toFloat();
+
+        if (deltaDist < (poolLen * 0.5)) {
+            return false;
+        }
+
+        var lapCount = Math.round(deltaDist / poolLen).toNumber();
+        if (lapCount < 1) {
+            lapCount = 1;
+        }
+
+        var elapsedSinceLastLapMs = _activeElapsedMs - _lastNativeLapActiveMs;
+        if (elapsedSinceLastLapMs < 0) {
+            elapsedSinceLastLapMs = 0;
+        }
+        var perLapDurationSec = (elapsedSinceLastLapMs.toFloat() / 1000.0) / lapCount.toFloat();
+
+        _lastNativeDistanceMeters = nativeDist;
+        _lastNativeLapActiveMs = _activeElapsedMs;
+
+        var wasPaused = _filter.isPaused();
+        if (wasPaused && allowWhilePaused) {
+            _filter.onResume();
+        }
+
+        for (var i = 0; i < lapCount; i++) {
+            _filter.onNativeLapEvent(perLapDurationSec);
+        }
+
+        if (wasPaused && allowWhilePaused) {
+            _filter.flushPendingOnStop();
+            _filter.onPause();
+        }
+
+        return true;
+    }
+
+    private function getExpectedLapSeconds() as Float? {
+        var liveMedian = _filter.getRollingMedianSeconds();
+        if (liveMedian != null) {
+            return liveMedian;
+        }
+        return _savedTypicalLapSec;
+    }
+
+    private function loadSavedTypicalLapSec() as Float? {
+        var raw = Storage.getValue(STORAGE_KEY_TYPICAL_LAP_SEC);
+        if (raw instanceof Float) {
+            var minFloor = _filter.getMinValidLapSeconds();
+            var maxCap = SwimSanityFilter.maxMedianLapForPoolLength(_filter.getPoolLengthMeters());
+            if (raw >= minFloor && raw <= maxCap) {
+                return raw;
+            }
+        }
+        return null;
+    }
+
+    private function persistTypicalLapSec() as Void {
+        if (_filter.getValidLaps() < 2) {
+            return;
+        }
+        var median = _filter.getRollingMedianSeconds();
+        if (median != null) {
+            _savedTypicalLapSec = median;
+            Storage.setValue(STORAGE_KEY_TYPICAL_LAP_SEC, median);
+        }
+    }
 
     private function updateActiveElapsedMs(actInfo as Activity.Info?) as Void {
         var nowMs = System.getTimer();
