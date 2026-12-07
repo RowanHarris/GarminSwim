@@ -17,4 +17,6 @@
     <string id="FitCleanAvgPaceLabel">Clean Avg Pace</string>
     <string id="FitCleanAvgPaceUnits">s/100m</string>
     <string id="FitNativeLapsLabel">Native Laps</string>
+    <string id="FitFirstLapSecLabel">First Lap Time</string>
+    <string id="FitFirstLapSecUnits">s</string>
 </resources>

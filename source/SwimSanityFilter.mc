@@ -77,6 +77,7 @@ class SwimSanityFilter {
     private var _validLaps as Number;
     private var _nativeLapCount as Number;
     private var _filteredPhantomCount as Number;
+    private var _firstNativeLapSec as Float;
 
     private var _recentLapDurations as Array<Float>;
     private var _pendingDurationSec as Float;
@@ -101,6 +102,7 @@ class SwimSanityFilter {
         _validLaps = 0;
         _nativeLapCount = 0;
         _filteredPhantomCount = 0;
+        _firstNativeLapSec = 0.0;
 
         _recentLapDurations = [] as Array<Float>;
         _pendingDurationSec = 0.0;
@@ -122,6 +124,7 @@ class SwimSanityFilter {
         _validLaps = 0;
         _nativeLapCount = 0;
         _filteredPhantomCount = 0;
+        _firstNativeLapSec = 0.0;
 
         _recentLapDurations = [] as Array<Float>;
         _pendingDurationSec = 0.0;
@@ -205,7 +208,7 @@ class SwimSanityFilter {
             if (_filteredPhantomCount > 0) {
                 _filteredPhantomCount -= 1;
             }
-            commitValidLap(pendingSec, false);
+            commitValidLap(pendingSec, false, true);
             return true;
         }
         return false;
@@ -288,6 +291,17 @@ class SwimSanityFilter {
         }
 
         _nativeLapCount += 1;
+        if (_nativeLapCount == 1) {
+            _firstNativeLapSec = lapDurationSec;
+            // On Garmin Venu 3 (SUB_SPORT_LAP_SWIMMING), the very first 0 -> poolLength
+            // elapsedDistance step fires shortly after active swimming starts (~8-15s into
+            // Lap 1, counting the length in progress). Accept Lap #1 immediately so we never
+            // fall permanently 1 lap behind; only seed the rolling median if it cleared the
+            // full single-lap floor (>= 28s for 50m / >= 14s for 25m).
+            var seedMedian = passesHardFloor(lapDurationSec);
+            commitValidLap(lapDurationSec, seedMedian, seedMedian);
+            return RESULT_ACCEPTED;
+        }
 
         // Wall Double-Tap Glitch Rejection:
         // Discard any lap event firing < 10s immediately after a just-committed valid lap.
@@ -315,14 +329,14 @@ class SwimSanityFilter {
                 if (_filteredPhantomCount > 0) {
                     _filteredPhantomCount -= 1;
                 }
-                commitValidLap(avgEach, true);
-                commitValidLap(avgEach, false);
+                commitValidLap(avgEach, true, true);
+                commitValidLap(avgEach, false, true);
                 return RESULT_RECOVERED_TWO_LAPS;
             }
         }
 
         if (evaluateCandidateLap(candidateDuration)) {
-            commitValidLap(candidateDuration, true);
+            commitValidLap(candidateDuration, true, true);
             return wasPendingMerge ? RESULT_MERGED_ACCEPTED : RESULT_ACCEPTED;
         }
 
@@ -350,8 +364,12 @@ class SwimSanityFilter {
     }
 
     //! Commits a single validated lap, tracks any late-confirmation carry-over credit,
-    //! and updates the rolling median (ignoring slow outliers).
-    private function commitValidLap(durationSec as Float, updateDelayCredit as Boolean) as Void {
+    //! and optionally updates the rolling median (ignoring slow outliers and short Lap #1 lock-ons).
+    private function commitValidLap(
+        durationSec as Float,
+        updateDelayCredit as Boolean,
+        allowMedianUpdate as Boolean
+    ) as Void {
         var prevMedian = getRollingMedianSeconds();
 
         _validLaps += 1;
@@ -373,8 +391,8 @@ class SwimSanityFilter {
             _lastDelayCreditSec = excess;
         }
 
-        // Protect rolling median from slow outliers (e.g. a wall rest or missed native turn)
-        var shouldUpdateMedian = (durationSec <= _maxMedianLapSec);
+        // Protect rolling median from slow outliers and short initial active-length lock-ons
+        var shouldUpdateMedian = allowMedianUpdate && (durationSec <= _maxMedianLapSec);
         if (shouldUpdateMedian && prevMedian != null) {
             if (durationSec > (prevMedian * MAX_MEDIAN_OUTLIER_RATIO)) {
                 shouldUpdateMedian = false;
@@ -442,6 +460,10 @@ class SwimSanityFilter {
 
     public function getNativeLapCount() as Number {
         return _nativeLapCount;
+    }
+
+    public function getFirstNativeLapSeconds() as Float {
+        return _firstNativeLapSec;
     }
 
     public function getValidDistanceMeters() as Number {

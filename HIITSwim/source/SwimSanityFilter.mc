@@ -154,7 +154,7 @@ class SwimSanityFilter {
             if (_filteredPhantomCount > 0) {
                 _filteredPhantomCount -= 1;
             }
-            commitValidLap(pendingSec, false);
+            commitValidLap(pendingSec, false, true);
             return true;
         }
         return false;
@@ -218,6 +218,11 @@ class SwimSanityFilter {
         }
 
         _nativeLapCount += 1;
+        if (_nativeLapCount == 1) {
+            var seedMedian = passesHardFloor(lapDurationSec);
+            commitValidLap(lapDurationSec, seedMedian, seedMedian);
+            return RESULT_ACCEPTED;
+        }
 
         if (_state == STATE_SWIMMING && _justCommittedValidLap) {
             if ((_discardedSinceCommitSec + lapDurationSec) < DOUBLE_TAP_GLITCH_SEC) {
@@ -239,14 +244,14 @@ class SwimSanityFilter {
                 if (_filteredPhantomCount > 0) {
                     _filteredPhantomCount -= 1;
                 }
-                commitValidLap(avgEach, true);
-                commitValidLap(avgEach, false);
+                commitValidLap(avgEach, true, true);
+                commitValidLap(avgEach, false, true);
                 return RESULT_RECOVERED_TWO_LAPS;
             }
         }
 
         if (evaluateCandidateLap(candidateDuration)) {
-            commitValidLap(candidateDuration, true);
+            commitValidLap(candidateDuration, true, true);
             return wasPendingMerge ? RESULT_MERGED_ACCEPTED : RESULT_ACCEPTED;
         }
 
@@ -271,7 +276,11 @@ class SwimSanityFilter {
         return true;
     }
 
-    private function commitValidLap(durationSec as Float, updateDelayCredit as Boolean) as Void {
+    private function commitValidLap(
+        durationSec as Float,
+        updateDelayCredit as Boolean,
+        allowMedianUpdate as Boolean
+    ) as Void {
         var prevMedian = getRollingMedianSeconds();
 
         _validLaps += 1;
@@ -290,7 +299,7 @@ class SwimSanityFilter {
             _lastDelayCreditSec = excess;
         }
 
-        var shouldUpdateMedian = (durationSec <= _maxMedianLapSec);
+        var shouldUpdateMedian = allowMedianUpdate && (durationSec <= _maxMedianLapSec);
         if (shouldUpdateMedian && prevMedian != null) {
             if (durationSec > (prevMedian * MAX_MEDIAN_OUTLIER_RATIO)) {
                 shouldUpdateMedian = false;

@@ -61,22 +61,43 @@ class SwimSanityFilterTest {
 
     (:test)
     public static function testHardFloor50mAnd25mPools(logger as Test.Logger) as Boolean {
-        logger.debug("Testing hard minimum lap duration floor for 50m (28s) and 25m (14s) pools");
+        logger.debug("Testing Lap #1 startup lock-on acceptance and hard minimum lap floor on subsequent laps");
 
+        // Lap #1 active-length lock-on (10s) is accepted immediately without seeding rolling median
         var filter50 = new SwimSanityFilter(50);
         assertFloatNear(filter50.getMinValidLapSeconds(), 28.0, 0.01, "50m min floor is 28s");
-        Test.assertEqual(SwimSanityFilter.RESULT_PENDING_MERGE, filter50.onNativeLapEvent(27.9));
-        Test.assertEqual(0, filter50.getValidLaps());
+        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, filter50.onNativeLapEvent(10.0));
+        Test.assertEqual(1, filter50.getValidLaps());
+        Test.assert(filter50.getRollingMedianSeconds() == null);
+        assertFloatNear(filter50.getFirstNativeLapSeconds(), 10.0, 0.01, "Records first native lap time");
 
+        // Subsequent < 28s split (27.9s) is caught by the 50m hard floor into STATE_PENDING_MERGE
+        Test.assertEqual(SwimSanityFilter.RESULT_PENDING_MERGE, filter50.onNativeLapEvent(27.9));
+        Test.assertEqual(1, filter50.getValidLaps());
+
+        // 25m pool: Lap #1 accepted, Lap #2 < 14s rejected into pending, >= 14s accepted
         var filter25 = new SwimSanityFilter(25);
         assertFloatNear(filter25.getMinValidLapSeconds(), 14.0, 0.01, "25m min floor is 14s");
+        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, filter25.onNativeLapEvent(20.0));
         Test.assertEqual(SwimSanityFilter.RESULT_PENDING_MERGE, filter25.onNativeLapEvent(13.9));
-        Test.assertEqual(0, filter25.getValidLaps());
+        Test.assertEqual(1, filter25.getValidLaps());
 
         var filter25Ok = new SwimSanityFilter(25);
+        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, filter25Ok.onNativeLapEvent(20.0));
         Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, filter25Ok.onNativeLapEvent(14.0));
-        Test.assertEqual(1, filter25Ok.getValidLaps());
-        Test.assertEqual(25, filter25Ok.getValidDistanceMeters());
+        Test.assertEqual(2, filter25Ok.getValidLaps());
+        Test.assertEqual(50, filter25Ok.getValidDistanceMeters());
+
+        // Full Venu 3 1,000m swim with 10s Lap #1 lock-on + 19 normal laps -> 20/20 = 1,000m!
+        var venu3Swim = new SwimSanityFilter(50);
+        Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, venu3Swim.onNativeLapEvent(10.0));
+        for (var i = 0; i < 19; i++) {
+            venu3Swim.recordHeartRateSample(123);
+            Test.assertEqual(SwimSanityFilter.RESULT_ACCEPTED, venu3Swim.onNativeLapEvent(58.0));
+        }
+        Test.assertEqual(20, venu3Swim.getNativeLapCount());
+        Test.assertEqual(20, venu3Swim.getValidLaps());
+        Test.assertEqual(1000, venu3Swim.getValidDistanceMeters());
 
         return true;
     }

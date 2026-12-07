@@ -34,12 +34,13 @@ class SwimApp extends Application.AppBase {
     private static const FIT_FIELD_CLEAN_LAPS_ID as Number = 1;
     private static const FIT_FIELD_CLEAN_AVG_PACE_ID as Number = 2;
     private static const FIT_FIELD_NATIVE_LAPS_ID as Number = 3;
+    private static const FIT_FIELD_FIRST_LAP_SEC_ID as Number = 4;
 
     // Lightweight 1 Hz cadence matching native Garmin Pool Swim display updates
     private static const POLL_INTERVAL_MS as Number = 1000;
 
-    // Provisional turn display thresholds (ratio of expected single-lap duration)
-    private static const PROVISIONAL_SHOW_RATIO as Float = 0.90;
+    // Provisional turn display thresholds (only engages if past a full expected lap without update)
+    private static const PROVISIONAL_SHOW_RATIO as Float = 0.98;
     private static const PROVISIONAL_MAX_RATIO as Float = 2.10;
 
     private var _filter as SwimSanityFilter;
@@ -50,6 +51,7 @@ class SwimApp extends Application.AppBase {
     private var _fitCleanLaps as FitContributor.Field?;
     private var _fitCleanAvgPace as FitContributor.Field?;
     private var _fitNativeLaps as FitContributor.Field?;
+    private var _fitFirstLapSec as FitContributor.Field?;
 
     private var _pollTimer as Timer.Timer?;
     private var _lastNativeDistanceMeters as Float;
@@ -69,6 +71,7 @@ class SwimApp extends Application.AppBase {
         _fitCleanLaps = null;
         _fitCleanAvgPace = null;
         _fitNativeLaps = null;
+        _fitFirstLapSec = null;
 
         _pollTimer = null;
         _lastNativeDistanceMeters = 0.0;
@@ -208,6 +211,16 @@ class SwimApp extends Application.AppBase {
             {
                 :mesgType => FitContributor.MESG_TYPE_SESSION,
                 :units => "laps"
+            }
+        );
+
+        _fitFirstLapSec = session.createField(
+            "first_lap_sec",
+            FIT_FIELD_FIRST_LAP_SEC_ID,
+            FitContributor.DATA_TYPE_FLOAT,
+            {
+                :mesgType => FitContributor.MESG_TYPE_SESSION,
+                :units => "s"
             }
         );
 
@@ -518,6 +531,11 @@ class SwimApp extends Application.AppBase {
         var fNative = _fitNativeLaps;
         if (fNative != null) {
             fNative.setData(nativeLaps);
+        }
+
+        var fFirstSec = _fitFirstLapSec;
+        if (fFirstSec != null) {
+            fFirstSec.setData(_filter.getFirstNativeLapSeconds());
         }
     }
 

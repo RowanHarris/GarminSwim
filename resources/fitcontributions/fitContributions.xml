@@ -28,5 +28,12 @@
             precision="0"
             dataLabel="@Strings.FitNativeLapsLabel"
             unitLabel="@Strings.FitCleanLapsUnits" />
+        <fitField
+            id="4"
+            displayInActivitySummary="true"
+            sortOrder="4"
+            precision="1"
+            dataLabel="@Strings.FitFirstLapSecLabel"
+            unitLabel="@Strings.FitFirstLapSecUnits" />
     </fitContributions>
 </resources>
