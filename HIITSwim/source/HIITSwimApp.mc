@@ -43,6 +43,7 @@ class HIITSwimApp extends Application.AppBase {
     private var _lastNativeLapActiveMs as Number;
     private var _stageLapClockMs as Number;
     private var _currentHeartRate as Number?;
+    private var _completeFlushChecksRemaining as Number;
 
     public function initialize() {
         AppBase.initialize();
@@ -62,6 +63,7 @@ class HIITSwimApp extends Application.AppBase {
         _lastNativeLapActiveMs = 0;
         _stageLapClockMs = 0;
         _currentHeartRate = null;
+        _completeFlushChecksRemaining = 0;
     }
 
     public function onStart(state as Dictionary?) as Void {
@@ -79,8 +81,14 @@ class HIITSwimApp extends Application.AppBase {
 
         var session = _session;
         if (session != null && session.isRecording()) {
-            syncSessionFitFields();
             session.stop();
+            if (_engine.isOpenSwimStage()) {
+                interceptNativeLaps(Activity.getActivityInfo(), true);
+                if (_filter.flushPendingOnStop()) {
+                    _engine.setActiveOpenStageLaps(_filter.getValidLaps());
+                }
+            }
+            syncSessionFitFields();
         }
     }
 
@@ -96,8 +104,23 @@ class HIITSwimApp extends Application.AppBase {
 
     public function onPollTimer() as Void {
         var stage = _engine.getStage();
-        if (stage == HIITWorkoutEngine.STAGE_READY || stage == HIITWorkoutEngine.STAGE_COMPLETE) {
+        if (stage == HIITWorkoutEngine.STAGE_READY) {
             sampleHeartRate(Activity.getActivityInfo());
+            return;
+        }
+        if (stage == HIITWorkoutEngine.STAGE_COMPLETE) {
+            var completeInfo = Activity.getActivityInfo();
+            sampleHeartRate(completeInfo);
+            // For 3 seconds after ending Cool-down, catch any final-lap distance flush
+            // emitted asynchronously by Garmin's swim engine upon session.stop().
+            if (_completeFlushChecksRemaining > 0) {
+                _completeFlushChecksRemaining -= 1;
+                if (interceptNativeLaps(completeInfo, true)) {
+                    writeCompletedStageLapFields();
+                    syncSessionFitFields();
+                    WatchUi.requestUpdate();
+                }
+            }
             return;
         }
 
@@ -137,7 +160,7 @@ class HIITSwimApp extends Application.AppBase {
         if (_engine.isOpenSwimStage()) {
             _stageLapClockMs += deltaMs;
             _filter.recordHeartRateSample(hr);
-            if (interceptNativeLaps(actInfo)) {
+            if (interceptNativeLaps(actInfo, false)) {
                 syncSessionFitFields();
             }
         } else {
@@ -163,30 +186,42 @@ class HIITSwimApp extends Application.AppBase {
             return HIITWorkoutEngine.STAGE_COMPLETE;
         }
 
+        if (currentStage == HIITWorkoutEngine.STAGE_COOLDOWN) {
+            // Stop session FIRST so Garmin's native swim engine flushes the final
+            // in-progress cool-down length into ActivityInfo.elapsedDistance.
+            var session = _session;
+            if (session != null && session.isRecording()) {
+                session.stop();
+            }
+
+            interceptNativeLaps(Activity.getActivityInfo(), true);
+            if (_filter.flushPendingOnStop()) {
+                _engine.setActiveOpenStageLaps(_filter.getValidLaps());
+            }
+            _filter.onPause();
+
+            var completeStage = _engine.advanceStage(); // COOLDOWN -> COMPLETE
+            writeCompletedStageLapFields();
+            syncSessionFitFields();
+            _completeFlushChecksRemaining = 3;
+            _lastTickSystemMs = null;
+
+            vibrateDouble();
+            WatchUi.requestUpdate();
+            return completeStage;
+        }
+
         var actInfo = Activity.getActivityInfo();
         if (_engine.isOpenSwimStage()) {
-            interceptNativeLaps(actInfo);
+            interceptNativeLaps(actInfo, false);
             if (_filter.flushPendingOnStop()) {
                 _engine.setActiveOpenStageLaps(_filter.getValidLaps());
             }
         }
         var newStage = _engine.advanceStage();
 
-        if (newStage == HIITWorkoutEngine.STAGE_COMPLETE) {
-            writeCompletedStageLapFields();
-            syncSessionFitFields();
-            var session = _session;
-            if (session != null && session.isRecording()) {
-                session.stop();
-            }
-            _lastTickSystemMs = null;
-            vibrateDouble();
-            WatchUi.requestUpdate();
-            return newStage;
-        }
-
         commitLapMarkerToFit();
-        prepareStageSensorState(newStage, actInfo);
+        prepareStageSensorState(newStage, Activity.getActivityInfo());
         syncSessionFitFields();
 
         if (newStage == HIITWorkoutEngine.STAGE_FAST) {
@@ -206,6 +241,8 @@ class HIITSwimApp extends Application.AppBase {
             return;
         }
 
+        _completeFlushChecksRemaining = 0;
+
         var actInfo = Activity.getActivityInfo();
         syncNativeDistanceBaseline(actInfo);
         _lastNativeLapActiveMs = _stageLapClockMs;
@@ -224,15 +261,30 @@ class HIITSwimApp extends Application.AppBase {
     }
 
     public function saveAndExit() as Void {
-        syncSessionFitFields();
+        _completeFlushChecksRemaining = 0;
 
         var session = _session;
         if (session != null) {
             if (session.isRecording()) {
                 session.stop();
             }
+            var stage = _engine.getStage();
+            if (stage == HIITWorkoutEngine.STAGE_COOLDOWN || stage == HIITWorkoutEngine.STAGE_COMPLETE) {
+                interceptNativeLaps(Activity.getActivityInfo(), true);
+                if (_filter.flushPendingOnStop()) {
+                    if (stage == HIITWorkoutEngine.STAGE_COOLDOWN) {
+                        _engine.setActiveOpenStageLaps(_filter.getValidLaps());
+                    } else {
+                        _engine.updateCompletedCooldownLaps(_filter.getValidLaps());
+                    }
+                }
+                writeCompletedStageLapFields();
+            }
+            syncSessionFitFields();
             session.save();
             _session = null;
+        } else {
+            syncSessionFitFields();
         }
 
         _engine.reset();
@@ -240,6 +292,7 @@ class HIITSwimApp extends Application.AppBase {
     }
 
     public function discardAndExit() as Void {
+        _completeFlushChecksRemaining = 0;
         var session = _session;
         if (session != null) {
             if (session.isRecording()) {
@@ -299,6 +352,7 @@ class HIITSwimApp extends Application.AppBase {
         _lastNativeLapActiveMs = 0;
         _stageLapClockMs = 0;
         _lastTickSystemMs = System.getTimer();
+        _completeFlushChecksRemaining = 0;
 
         var session = ActivityRecording.createSession({
             :name => "HIIT Swim",
@@ -384,7 +438,7 @@ class HIITSwimApp extends Application.AppBase {
         }
     }
 
-    private function interceptNativeLaps(actInfo as Activity.Info?) as Boolean {
+    private function interceptNativeLaps(actInfo as Activity.Info?, allowWhilePaused as Boolean) as Boolean {
         if (actInfo == null || actInfo.elapsedDistance == null) {
             return false;
         }
@@ -408,11 +462,26 @@ class HIITSwimApp extends Application.AppBase {
             _lastNativeDistanceMeters = nativeDist;
             _lastNativeLapActiveMs = _stageLapClockMs;
 
+            var wasPaused = _filter.isPaused();
+            if (wasPaused && allowWhilePaused) {
+                _filter.onResume();
+            }
+
             for (var i = 0; i < lapCount; i++) {
                 _filter.onNativeLapEvent(perLapSec);
             }
 
-            _engine.setActiveOpenStageLaps(_filter.getValidLaps());
+            if (wasPaused && allowWhilePaused) {
+                _filter.flushPendingOnStop();
+                _filter.onPause();
+            }
+
+            var validLaps = _filter.getValidLaps();
+            if (_engine.isOpenSwimStage()) {
+                _engine.setActiveOpenStageLaps(validLaps);
+            } else if (_engine.getStage() == HIITWorkoutEngine.STAGE_COMPLETE) {
+                _engine.updateCompletedCooldownLaps(validLaps);
+            }
             return true;
         }
         return false;

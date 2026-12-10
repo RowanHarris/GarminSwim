@@ -252,6 +252,19 @@ class HIITWorkoutEngine {
         }
     }
 
+    //! Updates Cool-down lap totals if Garmin's native swim engine flushes a final length
+    //! immediately after session.stop() upon entering STAGE_COMPLETE.
+    public function updateCompletedCooldownLaps(validLaps as Number) as Void {
+        if (validLaps < 0) {
+            validLaps = 0;
+        }
+        if (_stage == STAGE_COMPLETE) {
+            _cooldownLaps = validLaps;
+            _lastCompletedStageLaps = _cooldownLaps;
+            _lastCompletedStageDistance = _cooldownLaps * _poolLengthMeters;
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Internal Stage Initializers
     // -------------------------------------------------------------------------

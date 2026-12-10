@@ -99,6 +99,14 @@ class HIITSwimTest {
         Test.assertEqual(21, engine.getTotalValidLaps());
         Test.assertEqual(1050, engine.getTotalValidDistanceMeters());
 
+        // Late post-stop flush adds final cool-down lap after entering STAGE_COMPLETE
+        engine.updateCompletedCooldownLaps(3);
+        Test.assertEqual(3, engine.getCooldownLaps());
+        Test.assertEqual(3, engine.getLastCompletedStageLaps());
+        Test.assertEqual(150, engine.getLastCompletedStageDistanceMeters());
+        Test.assertEqual(22, engine.getTotalValidLaps());
+        Test.assertEqual(1100, engine.getTotalValidDistanceMeters());
+
         return true;
     }
 
