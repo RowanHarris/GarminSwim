@@ -1,61 +1,34 @@
 import Toybox.Lang;
+import Toybox.System;
 import Toybox.Timer;
 import Toybox.WatchUi;
 
-//! Physical-button-only BehaviorDelegate for Venu 3 HIIT Swim.
+//! Physical-button-only InputDelegate for Venu 3 HIIT Swim.
 //!
-//! All touchscreen taps/swipes/holds/drags are ignored so water splashes never
-//! interfere with the workout:
+//! Inherits WatchUi.InputDelegate directly (instead of BehaviorDelegate) so water-entry
+//! swipes/flicks are never translated into onBack() or onSelect(). All touchscreen events
+//! are unconditionally swallowed in every state (including Ready before submerging):
 //!   - Top-Right (KEY_ENTER): Linearly advances through every stage
 //!     (Ready -> Warm-up -> Fast 1..4 -> Rest 1..4 -> Cool-down -> Save/Discard menu).
 //!   - Bottom-Right (KEY_ESC): Exits cleanly when Ready; during Warm-up & Cool-down
 //!     short press = +1 lap, long press (>= 700ms) = -1 lap; ignored during Fast/Rest.
-class HIITSwimDelegate extends WatchUi.BehaviorDelegate {
+class HIITSwimDelegate extends WatchUi.InputDelegate {
 
     private static const LONG_PRESS_THRESHOLD_MS as Number = 700;
 
     private var _app as HIITSwimApp;
     private var _escHoldTimer as Timer.Timer?;
-    private var _escPressedActive as Boolean;
     private var _escLongPressTriggered as Boolean;
 
     public function initialize(app as HIITSwimApp) {
-        BehaviorDelegate.initialize();
+        InputDelegate.initialize();
         _app = app;
         _escHoldTimer = null;
-        _escPressedActive = false;
         _escLongPressTriggered = false;
     }
 
     // -------------------------------------------------------------------------
-    // Behavior Overrides (Separate Physical Buttons from Touch Gestures)
-    // -------------------------------------------------------------------------
-
-    public function onSelect() as Boolean {
-        return false;
-    }
-
-    public function onBack() as Boolean {
-        if (!_escPressedActive && _app.getEngine().getStage() != HIITWorkoutEngine.STAGE_READY) {
-            return true;
-        }
-        return false;
-    }
-
-    public function onNextPage() as Boolean {
-        return false;
-    }
-
-    public function onPreviousPage() as Boolean {
-        return false;
-    }
-
-    public function onMenu() as Boolean {
-        return false;
-    }
-
-    // -------------------------------------------------------------------------
-    // Touchscreen Splash Suppression
+    // Touchscreen Splash Suppression (All Touch Gestures Ignored in Every State)
     // -------------------------------------------------------------------------
 
     public function onTap(clickEvent as WatchUi.ClickEvent) as Boolean {
@@ -78,6 +51,14 @@ class HIITSwimDelegate extends WatchUi.BehaviorDelegate {
         return true;
     }
 
+    public function onFlick(flickEvent as WatchUi.FlickEvent) as Boolean {
+        return true;
+    }
+
+    public function onSelectable(selectableEvent as WatchUi.SelectableEvent) as Boolean {
+        return true;
+    }
+
     // -------------------------------------------------------------------------
     // Physical Hardware Button Handling (Venu 3 Top-Right & Bottom-Right)
     // -------------------------------------------------------------------------
@@ -85,7 +66,6 @@ class HIITSwimDelegate extends WatchUi.BehaviorDelegate {
     public function onKeyPressed(keyEvent as WatchUi.KeyEvent) as Boolean {
         var key = keyEvent.getKey();
         if (key == WatchUi.KEY_ESC) {
-            _escPressedActive = true;
             if (_app.getEngine().isOpenSwimStage()) {
                 cancelEscHoldTimer();
                 _escLongPressTriggered = false;
@@ -115,7 +95,8 @@ class HIITSwimDelegate extends WatchUi.BehaviorDelegate {
         if (key == WatchUi.KEY_ESC) {
             var stage = _app.getEngine().getStage();
             if (stage == HIITWorkoutEngine.STAGE_READY) {
-                return false;
+                // Only the physical Bottom-Right button exits cleanly from Ready
+                System.exit();
             }
 
             cancelEscHoldTimer();
@@ -140,7 +121,6 @@ class HIITSwimDelegate extends WatchUi.BehaviorDelegate {
         var key = keyEvent.getKey();
         if (key == WatchUi.KEY_ESC) {
             cancelEscHoldTimer();
-            _escPressedActive = false;
             _escLongPressTriggered = false;
             return true;
         }

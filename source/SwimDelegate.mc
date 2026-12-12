@@ -1,70 +1,34 @@
 import Toybox.Lang;
+import Toybox.System;
 import Toybox.Timer;
 import Toybox.WatchUi;
 
-//! Physical-button-only BehaviorDelegate for Garmin Venu 3 pool swimming.
+//! Physical-button-only InputDelegate for Garmin Venu 3 pool swimming.
 //!
-//! Touchscreen splash immunity:
-//!   On Venu 3, BehaviorDelegate maps screen taps to onSelect() and right-swipes
-//!   to onBack() BEFORE invoking raw onTap()/onSwipe(). Therefore onSelect(),
-//!   onBack(), onNextPage(), onPreviousPage(), and onMenu() intentionally return
-//!   false so that:
-//!     - Touchscreen splashes fall through to onTap/onSwipe/onHold/onDrag/onRelease
-//!       and are completely swallowed (return true).
-//!     - Physical hardware buttons fall through to onKey() / onKeyPressed() /
-//!       onKeyReleased(), giving exclusive hardware-button control underwater:
-//!         * Top-Right (KEY_ENTER): Start -> Pause -> Open Pause Menu (Resume / Save / Discard / -1 Lap)
-//!         * Bottom-Right (KEY_ESC): Exit when Ready; Short press = +1 valid lap;
-//!           Long press (>= 700ms) = -1 valid lap.
-class SwimDelegate extends WatchUi.BehaviorDelegate {
+//! Inherits WatchUi.InputDelegate directly (instead of BehaviorDelegate) so the OS
+//! never translates water-entry swipes/flicks into onBack() or onSelect(). Every
+//! touchscreen callback (tap, hold, release, swipe, drag, flick, selectable) is
+//! unconditionally swallowed in ALL states (including Ready before submerging):
+//!   * Top-Right (KEY_ENTER): Start -> Pause -> Open Pause Menu (Resume / Save / Discard / -1 Lap)
+//!   * Bottom-Right (KEY_ESC): Exit when Ready; Short press = +1 valid lap;
+//!     Long press (>= 700ms) = -1 valid lap.
+class SwimDelegate extends WatchUi.InputDelegate {
 
     private static const LONG_PRESS_THRESHOLD_MS as Number = 700;
 
     private var _app as SwimApp;
     private var _escHoldTimer as Timer.Timer?;
-    private var _escPressedActive as Boolean;
     private var _escLongPressTriggered as Boolean;
 
     public function initialize(app as SwimApp) {
-        BehaviorDelegate.initialize();
+        InputDelegate.initialize();
         _app = app;
         _escHoldTimer = null;
-        _escPressedActive = false;
         _escLongPressTriggered = false;
     }
 
     // -------------------------------------------------------------------------
-    // Behavior Overrides: Yield to raw InputDelegate handlers so touch gestures
-    // and physical hardware keys can be strictly separated.
-    // -------------------------------------------------------------------------
-
-    public function onSelect() as Boolean {
-        return false;
-    }
-
-    public function onBack() as Boolean {
-        // Block accidental swipe-right back gestures during an active/paused swim
-        // while allowing genuine physical KEY_ESC presses to fall through to onKey().
-        if (!_escPressedActive && _app.getSessionState() != SwimApp.SESSION_READY) {
-            return true;
-        }
-        return false;
-    }
-
-    public function onNextPage() as Boolean {
-        return false;
-    }
-
-    public function onPreviousPage() as Boolean {
-        return false;
-    }
-
-    public function onMenu() as Boolean {
-        return false;
-    }
-
-    // -------------------------------------------------------------------------
-    // Touchscreen Splash Suppression (All Touch Gestures Ignored)
+    // Touchscreen Splash Suppression (All Touch Gestures Ignored in Every State)
     // -------------------------------------------------------------------------
 
     public function onTap(clickEvent as WatchUi.ClickEvent) as Boolean {
@@ -87,6 +51,14 @@ class SwimDelegate extends WatchUi.BehaviorDelegate {
         return true;
     }
 
+    public function onFlick(flickEvent as WatchUi.FlickEvent) as Boolean {
+        return true;
+    }
+
+    public function onSelectable(selectableEvent as WatchUi.SelectableEvent) as Boolean {
+        return true;
+    }
+
     // -------------------------------------------------------------------------
     // Physical Hardware Button Handling (Venu 3 Top-Right & Bottom-Right)
     // -------------------------------------------------------------------------
@@ -94,7 +66,6 @@ class SwimDelegate extends WatchUi.BehaviorDelegate {
     public function onKeyPressed(keyEvent as WatchUi.KeyEvent) as Boolean {
         var key = keyEvent.getKey();
         if (key == WatchUi.KEY_ESC) {
-            _escPressedActive = true;
             if (_app.getSessionState() != SwimApp.SESSION_READY) {
                 cancelEscHoldTimer();
                 _escLongPressTriggered = false;
@@ -120,8 +91,8 @@ class SwimDelegate extends WatchUi.BehaviorDelegate {
         // Bottom-Right physical button (KEY_ESC)
         if (key == WatchUi.KEY_ESC) {
             if (_app.getSessionState() == SwimApp.SESSION_READY) {
-                // Allow normal app exit before a swim session has started
-                return false;
+                // Only the physical Bottom-Right button exits cleanly from Ready
+                System.exit();
             }
 
             cancelEscHoldTimer();
@@ -143,7 +114,6 @@ class SwimDelegate extends WatchUi.BehaviorDelegate {
         var key = keyEvent.getKey();
         if (key == WatchUi.KEY_ESC) {
             cancelEscHoldTimer();
-            _escPressedActive = false;
             _escLongPressTriggered = false;
             return true;
         }
